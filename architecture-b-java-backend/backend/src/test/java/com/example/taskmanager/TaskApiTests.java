@@ -6,15 +6,23 @@ import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
 import org.springframework.boot.test.context.SpringBootTest;
+import org.springframework.dao.DataAccessResourceFailureException;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
+import org.springframework.test.context.bean.override.mockito.MockitoSpyBean;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
+import org.springframework.transaction.annotation.Propagation;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.context.WebApplicationContext;
 
 import static org.hamcrest.Matchers.hasSize;
 import static org.hamcrest.Matchers.startsWith;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.mockito.ArgumentMatchers.any;
+import static org.mockito.ArgumentMatchers.anyLong;
+import static org.mockito.ArgumentMatchers.anyString;
+import static org.mockito.Mockito.doThrow;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
 import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.options;
@@ -28,7 +36,9 @@ import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.
  * Tests of the REST API against a real SQL database: in-memory H2 by default,
  * PostgreSQL when DB_URL points to one. The whole path runs: controller,
  * validation, service, repository, SQL. Every test is rolled back, so the
- * tests do not change the data for each other.
+ * tests do not change the data for each other. One test is the exception: it
+ * checks the rollback of the service itself and runs without a surrounding
+ * transaction.
  */
 @SpringBootTest
 @Transactional
@@ -39,7 +49,8 @@ public class TaskApiTests {
 	@Autowired
 	private WebApplicationContext context;
 
-	@Autowired
+	// The real repository, wrapped so that one test can make a single call fail.
+	@MockitoSpyBean
 	private TaskRepository repository;
 
 	@Value("${spring.datasource.url}")
@@ -253,7 +264,25 @@ public class TaskApiTests {
 			.andExpect(status().isNoContent());
 
 		// The foreign key is declared with ON DELETE CASCADE.
-		org.junit.jupiter.api.Assertions.assertEquals(0, repository.findEvents(id).size());
+		assertEquals(0, repository.findEvents(id).size());
+	}
+
+	@Test
+	@Transactional(propagation = Propagation.NOT_SUPPORTED)
+	public void shouldSaveNoTaskWhenItsHistoryCannotBeWritten() throws Exception {
+		// The database "fails" between the two INSERT statements of TaskService.create.
+		doThrow(new DataAccessResourceFailureException("connection lost"))
+			.when(repository).insertEvent(anyLong(), anyString(), any());
+		int before = repository.findAll().size();
+
+		mockMvc.perform(post("/api/tasks")
+				.contentType(MediaType.APPLICATION_JSON)
+				.content("""
+						{"title":"Half saved?"}"""))
+			.andExpect(status().isServiceUnavailable());
+
+		// The first INSERT was rolled back together with the failed second one.
+		assertEquals(before, repository.findAll().size());
 	}
 
 	@Test
